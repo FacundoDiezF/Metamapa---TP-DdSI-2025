@@ -1,208 +1,140 @@
 # MetaMapa
 
-**Sistema de gestión de mapeos colaborativos** · Trabajo Práctico Anual 2025 · Diseño de Sistemas de Información (UTN FRBA)
+**A decentralized, geo-referenced platform for collaborative mapping of events** such as natural disasters, fires or protests. Each institution (an NGO, a university, a government agency) hosts its own instance and combines data from static datasets, citizen contributions and external APIs, including other MetaMapa instances.
 
-MetaMapa es una plataforma de código abierto para **recopilar, visibilizar y mapear información de forma colaborativa**. Cada pieza de información es un **hecho** (por ejemplo un foco de incendio, un episodio de contaminación o un desastre natural) con título, descripción, categoría, ubicación, fecha y origen. Los hechos se ven en un mapa interactivo y se agrupan en **colecciones** públicas.
+Year-long team project for the *Information Systems Design* course at UTN FRBA (Universidad Tecnológica Nacional, Buenos Aires), March 2025 – February 2026.
 
-La idea de dominio: la inteligencia colectiva sirve si la información está ordenada, etiquetada y ubicada en tiempo y espacio. Por eso MetaMapa integra **varias fuentes de datos** (datasets, aportes de personas y APIs de terceros), las normaliza, calcula **consenso** entre fuentes y permite navegar en modo *curado* (solo hechos consensuados) o *irrestricto*.
+## Architecture
 
-> Pensado para que ONGs, universidades u organismos puedan instalarlo en sus propios servidores como una **instancia** propia, y para que distintas instancias se integren entre sí.
+```mermaid
+flowchart LR
+    browser(["Browser"])
 
----
+    subgraph client["Web client (server-side rendering)"]
+        web["Web server<br/>Spring MVC + Thymeleaf<br/>:8085"]
+    end
 
-## Qué se puede hacer
+    subgraph edge["Edge"]
+        gw["API Gateway<br/>Spring Cloud Gateway<br/>:8086"]
+        reg["Service registry<br/>Eureka<br/>:8761"]
+    end
 
-**Visualizadores (sin login)**
-- Explorar hechos y colecciones en un mapa interactivo (Leaflet) con detalle al hacer clic en cada marcador.
-- Filtrar por fecha, ubicación, categoría y fuente.
-- Alternar entre navegación **curada** e **irrestricta**.
-- Ver multimedia de cada hecho y generar **solicitudes de eliminación** con una justificación de al menos 500 caracteres.
+    subgraph services["Back-end services"]
+        usr["User service<br/>:8087"]
+        agg["Aggregation service<br/>:8080"]
+        stats["Statistics service<br/>:8084"]
+        sta["Static source<br/>:8083"]
+        dyn["Dynamic source<br/>:8081"]
+        prx["Proxy source<br/>:8082"]
+    end
 
-**Contribuyentes (anónimos o registrados)**
-- Subir hechos con texto, imágenes y otros archivos multimedia.
-- Los registrados pueden ver sus hechos y pedir ediciones durante **7 días** desde la carga.
+    db[("MySQL<br/>one schema per service")]
+    s3[("MinIO<br/>S3 API")]
+    georef[("GeoRef API")]
+    ext[("External APIs and<br/>other MetaMapa instances")]
 
-**Administradores**
-- Crear y gestionar colecciones, sus fuentes, criterios de pertenencia y algoritmo de consenso.
-- Importar datasets CSV como nuevas fuentes estáticas.
-- Aceptar, aceptar con cambios o rechazar hechos subidos, pedidos de edición y solicitudes de eliminación.
-- Consultar el panel de estadísticas.
-
----
-
-## Arquitectura
-
-MetaMapa es un **sistema de microservicios** sobre Spring Boot. El cliente web no tiene lógica de negocio: renderiza vistas del lado del servidor y consume únicamente al **API Gateway**, que valida la identidad y enruta cada request al servicio que corresponde.
-
-<img width="6144" height="4224" alt="ARQUIT" src="https://github.com/user-attachments/assets/80967de8-4f14-47d2-9bf5-573d4b40fb42" />
-
-
-
-### Módulos
-
-| Módulo | Puerto | Responsabilidad |
-|---|---|---|
-| `frontend` | 8085 | Cliente liviano con server side rendering (Spring MVC + Thymeleaf). Landing, mapa, colecciones, carga de hechos y panel de administración. |
-| `backend/api-gateway` | 8086 | Punto de entrada único. Enruta con Spring Cloud Gateway, valida el JWT y controla roles por ruta. |
-| `backend/server-registry` | 8761 | Servidor de descubrimiento Eureka. Los servicios se registran y el gateway los resuelve por nombre. |
-| `backend/user-service` | 8087 | Registro, login y refresh de tokens. Emite JWT firmados con RS256. |
-| `backend/aggregation-service` | 8080 | Núcleo del sistema: integra las fuentes, normaliza ubicaciones, administra colecciones, consenso y solicitudes de eliminación. |
-| `backend/static-source` | 8083 | Fuente estática: importa datasets CSV y expone sus hechos. |
-| `backend/dynamic-source` | 8081 | Fuente dinámica: recibe hechos de contribuyentes (con multimedia), revisiones de administradores y pedidos de edición. |
-| `backend/proxy-source` | 8082 | Fuente proxy: integra APIs externas (la API de desastres naturales de la cátedra y otras instancias de MetaMapa). |
-| `backend/statistics-service` | 8084 | Calcula estadísticas periódicamente a partir de los hechos del agregador. |
-
-Cada servicio con persistencia tiene **su propia base de datos MySQL** (`metamapa_aggregator`, `metamapa_static`, `metamapa_dynamic`, `metamapa_statistics`, `metamapa_users`), así que ningún servicio lee tablas de otro.
-
----
-
-## Cómo funciona
-
-### Fuentes de datos
-Hay tres tipos de fuente, todas detrás del mismo contrato para que el agregador las trate de forma homogénea:
-
-- **Estática** (`static-source`): el administrador sube un CSV. Un `CsvImporter` (OpenCSV) detrás de la interfaz `IImporter` lo parsea, y un scheduler procesa las importaciones pendientes.
-- **Dinámica** (`dynamic-source`): los contribuyentes cargan hechos con archivos multimedia. Los archivos se guardan en un almacenamiento compatible con **S3** (MinIO en desarrollo) con límites de cantidad y tamaño y una lista blanca de tipos MIME. Cada carga genera una `SubmissionRequest` que un administrador acepta, acepta con sugerencias o rechaza. Los usuarios registrados pueden pedir ediciones (`EventEditionRequest`) dentro de los 7 días posteriores a la carga.
-- **Proxy** (`proxy-source`): encapsula integraciones externas detrás de la interfaz `IAPI` (`NaturalDisastersAPI`, `MetaMapa`). Un scheduler consulta periódicamente las APIs y trae los hechos nuevos usando la fecha de última actualización.
-
-### Patrón Observer entre fuentes y agregador
-Las fuentes estática, dinámica y proxy tienen un `Publisher` y un `ISubscriber`. El agregador se registra como suscriptor (`/subscribers`) y recibe los hechos nuevos o modificados apenas se producen. El envío es asincrónico (`WebClient`), por lo que si el agregador no responde la fuente no se bloquea.
-
-### Servicio de agregación
-`aggregation-service` guarda una `Source` por cada fuente conectada y un `SourceClient` que sabe cómo hablar con el módulo de origen. Sobre esos hechos resuelve:
-
-- **Normalización**: antes de persistir, `NormalizationService` completa provincia, departamento y municipio a partir de las coordenadas consultando la API **Georef** del Estado argentino. También normaliza categorías para evitar duplicados por variaciones de nombre.
-- **Colecciones**: una colección es un conjunto de fuentes más **criterios** (`Condition`: por categoría, desde fecha, hasta fecha, título). Se refrescan con un cron configurable (por defecto, cada hora).
-- **Consenso** (patrón Strategy, `IConsensusAlgorithm`): *múltiples menciones*, *mayoría simple* y *absoluta*. Un hecho es equivalente a otro si coinciden título, descripción, coordenadas y fecha. Como puede ser costoso, `ConsensusManager` se reevalúa en un horario de baja carga (por defecto, 3 AM) y no en cada alta.
-- **Solicitudes de eliminación**: un `SpamDetector` compara los argumentos (sin *stopwords*) con los de otras solicitudes del mismo hecho y rechaza automáticamente las que son spam. Al aprobar una solicitud, el hecho se marca como eliminado y se avisa a la fuente de origen cuando corresponde.
-- **URLs de multimedia**: una estrategia de generación de URL (`ApiGatewayUrlStrategy`) arma links de archivos que pasan por el gateway.
-
-### Servicio de estadísticas
-`statistics-service` mantiene su propia base y, cada cierto intervalo (cron configurable), pide al agregador los hechos actualizados. Expone, entre otras:
-- provincias con más hechos de una colección o de una categoría,
-- categorías con más hechos reportados,
-- franjas horarias con más hechos de una categoría.
-
-### API Gateway y seguridad
-Todas las rutas se declaran en [`routes.yml`](backend/api-gateway/src/main/resources/routes.yml) con tres piezas:
-1. **Balanceo por nombre de servicio** (`lb://AGGREGATION-SERVICE`), resuelto por Eureka.
-2. **`StripPrefix=2`**: el gateway publica `/api/v1/...` y los servicios internos exponen rutas sin ese prefijo.
-3. **`AuthenticationFilter`** (filtro propio): valida el JWT (RS256), comprueba roles y es configurable por ruta.
-
-```yaml
-# ruta pública: cualquiera puede leer colecciones
-- id: get-collections
-  uri: lb://AGGREGATION-SERVICE
-  predicates: [ Path=/api/v1/collections, Method=GET ]
-  filters: [ StripPrefix=2 ]
-
-# ruta de administración: exige rol ADMIN
-- id: post-collection
-  uri: lb://AGGREGATION-SERVICE
-  predicates: [ Path=/api/v1/collections, Method=POST ]
-  filters: [ StripPrefix=2, AuthenticationFilter=ADMIN ]
-
-# autenticación opcional: anónimo o contribuyente
-- id: post-event
-  uri: lb://DYNAMIC-SOURCE
-  predicates: [ Path=/api/v1/events, Method=POST ]
-  filters:
-    - StripPrefix=2
-    - name: AuthenticationFilter
-      args: { required: false, roles: [ADMIN, CONTRIBUTOR] }
+    browser -- "session cookie" --> web
+    web -- "REST + Bearer JWT" --> gw
+    gw -. "service discovery" .-> reg
+    gw --> usr & agg & stats & sta & dyn
+    sta & dyn & prx -- "push new and updated events" --> agg
+    stats -- "scheduled pull" --> agg
+    agg -- "normalize locations" --> georef
+    prx -- "import" --> ext
+    dyn -- "media files" --> s3
+    usr & agg & stats & sta & dyn --> db
 ```
 
-Si el token es válido, el gateway agrega los headers `X-User-Id` y `X-User-Name`, así los servicios internos no tienen que parsear el JWT. Los **access tokens** duran 15 minutos y los **refresh tokens** 24 horas. Las claves RSA se pueden proveer por variables de entorno (`JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY`).
+- The **web client** never talks to the services directly: every call goes through the **API Gateway**, which verifies the JWT, checks the roles declared for the route and forwards the request to the right service, resolved through Eureka.
+- **Sources push data** to the aggregator. The aggregator subscribes to each source once; from then on the source notifies it of new and updated events, so nothing is polled.
+- Each service owns its own database schema; the proxy source keeps its state in memory.
 
-### Frontend
-Proyecto independiente y desacoplado de la lógica de negocio:
-- **Spring Boot MVC + Thymeleaf** con layouts (`layout/base.html`, `grid3.html`) y *fragments* reutilizables (tarjetas, modales, navbar).
-- **Bootstrap 5**, CSS modular (`tokens`, `base`, `components` y un archivo por página), **Leaflet** para el mapa y **htmx** para interacciones parciales.
-- Consume el gateway con `WebClient` desde una capa de servicios (`CollectionService`, `EventService`, `StatisticsService`, etc.) y maneja errores del backend con un `GlobalExceptionHandler`.
-- Sesión y roles con **Spring Security** y un proveedor de autenticación propio que delega el login en `user-service`.
+More detail in [docs/architecture.md](docs/architecture.md).
 
----
+## Features
 
-## Tecnologías
+- **Three kinds of sources**
+  - *Static*: admins upload CSV datasets, which are imported by a scheduled job. Sample datasets are included in the repository.
+  - *Dynamic*: citizens submit events, anonymously or registered, with images and videos. Admins review every submission, and registered authors can request edits for 7 days.
+  - *Proxy*: imports from the course's natural-disasters API (pages fetched in parallel) and from other MetaMapa instances.
+- **Aggregation**: collections defined by membership criteria (title, category, date range), filters and pagination, curated navigation backed by three consensus algorithms re-evaluated every night, and deletion requests with automatic spam rejection.
+- **Location normalization**: coordinates are turned into province, department and municipality through Argentina's GeoRef API, in parallel batches of up to 1,000 points, with deduplicated persistence.
+- **Security**: RS256-signed JWTs, BCrypt password hashing, role-based access control (two roles) enforced per route at the gateway, and user-identity headers that only the gateway can set.
+- **Statistics**: top categories, top provinces by category or collection, and busiest hours by category, recomputed on a schedule from aggregator data.
+- **Multimedia**: files stored in MinIO through the S3 API, restricted by a MIME-type whitelist and a maximum number of files per event, and served through the gateway.
 
-| Capa | Tecnologías |
+## Tech stack
+
+Java 17 · Spring Boot 3.4 · Spring Cloud 2024.0 (Gateway, Netflix Eureka) · Spring Data JPA / Hibernate · MySQL 8 · Spring Security · jjwt (RS256) · Spring WebClient · AWS SDK v2 + MinIO · Thymeleaf + Bootstrap · Maven (multi-module, wrapper included) · Postman / Newman
+
+## Quick start
+
+There is no Docker setup on `main`; every service runs as a regular Spring Boot application.
+
+**Requirements:** JDK 17+, MySQL 8 on `localhost:3306` and MinIO on `localhost:9000` with a bucket named `metamapa-media`. Maven is not needed because the Maven wrapper is included.
+
+1. In every service, copy `src/main/resources/application.properties.example` to `application.properties` and fill in the `<PLACEHOLDERS>`: database user and password, the RS256 key pair, MinIO keys and the credentials for the course API. The databases are created on startup.
+2. Start the services in this order (from `backend/<service>`, run `../mvnw spring-boot:run`):
+   1. `server-registry`
+   2. `user-service`, `static-source`, `dynamic-source`, `proxy-source`, `aggregation-service`, `statistics-service`
+   3. `api-gateway`
+   4. the web client (`frontend/`, run `./mvnw spring-boot:run`)
+3. Register the sources in the aggregator (`POST /source-clients`) to start the data flow. The `Seed` collection in [`postman/`](postman/) does it.
+4. Open <http://localhost:8085>.
+
+| Service | Port | | Service | Port |
+|---|---|---|---|---|
+| server-registry (Eureka) | 8761 | | dynamic-source | 8081 |
+| api-gateway | 8086 | | proxy-source | 8082 |
+| user-service | 8087 | | static-source | 8083 |
+| aggregation-service | 8080 | | statistics-service | 8084 |
+| web client | 8085 | | MinIO / MySQL | 9000 / 3306 |
+
+Step-by-step guide, including how to generate the JWT keys and create an admin user: [docs/running-locally.md](docs/running-locally.md).
+
+## Screenshots
+
+Taken from a local run with the static source's sample dataset (1,000 events, normalized through GeoRef) and a few citizen submissions. The UI is in Spanish.
+
+| Map view with filters | Events feed with normalized locations |
 |---|---|
-| Lenguaje y build | Java 17, Maven (multi-módulo con wrapper) |
-| Framework | Spring Boot 3.4.5, Spring Web, Spring Data JPA, Spring WebFlux (`WebClient`), Spring `@Scheduled` |
-| Microservicios | Spring Cloud Gateway, Netflix Eureka (server y client) |
-| Seguridad | Spring Security, JWT (jjwt, RS256) |
-| Persistencia | MySQL 8, Hibernate / JPA |
-| Archivos | Almacenamiento compatible con S3 (AWS SDK, MinIO en desarrollo), OpenCSV |
-| Integraciones | API Georef (datos.gob.ar), API de desastres naturales de la cátedra |
-| Frontend | Thymeleaf + Layout Dialect, Bootstrap 5.3, Leaflet 1.9, htmx, HTML5 / CSS3 / JS |
-| Otros | Lombok, Apache Commons Text |
+| ![Map view](docs/images/map.png) | ![Events feed](docs/images/explore.png) |
 
-### Patrones y decisiones de diseño
-- **Strategy**: algoritmos de consenso, generación de URLs, importadores de datasets.
-- **Observer**: fuentes que notifican hechos nuevos al agregador.
-- **Factory**: `SourceFactory`, `UserFactory`.
-- **Adapter**: integración con APIs externas detrás de `IAPI` y con la API de ubicaciones.
-- **Repositorio / Servicio / Controlador** en cada microservicio, con DTOs de entrada y salida separados de las entidades.
-- Tareas **calendarizadas** para refresco de colecciones, recálculo de consenso, importación de datasets y estadísticas.
+More: [admin panel, moderation queue](docs/images/admin-pending.png) · [collections](docs/images/collections.png) · [landing page](docs/images/landing.png)
 
-Los diagramas del proyecto están en [Miro](https://miro.com/app/board/uXjVIIto0Nc=/) y el documento de decisiones de diseño [acá](https://docs.google.com/document/d/1wWerL9a8_lSPYtvtudA35wlBbKm6wkR2Knrf753ctXE/edit?tab=t.0#heading=h.aczyuw2yex2w).
+## Testing
 
----
+The API is tested with **Postman collections organized by service and feature** (in [`postman/`](postman/)):
 
-## Cómo ejecutarlo
+- **3 collections with 86 requests**: the main collection (69 requests covering every service and the gateway), a data-seeding flow (6) and an end-to-end moderation scenario for the dynamic source (11).
+- **53 automated assertions** (`pm.test`):
+  - *Authentication*: register, login and refresh, plus the error cases (existing username, wrong password, access token sent to the refresh endpoint).
+  - *Route security*: one request per gateway rule with the expected `200`, `401` or `403`, including a missing, malformed or refresh token and the wrong role, and a regression test that forged `X-User-Id` headers never reach a service.
+  - *Moderation*: every step of the dynamic-source scenario, from submission to approved edit.
+- One environment file holds every base URL. Login and register store the returned tokens, and protected requests reuse them as `Bearer {{AccessToken}}`.
+- The other folders are checked by hand. There is no CI pipeline.
+- **Last run (2026-11-24, local stack, Newman):** gateway folder 19 requests and **36/36 assertions**; moderation scenario 11 requests and **17/17 assertions**.
 
-### Requisitos
-- JDK 17
-- MySQL 8 en `localhost:3306`
-- MinIO (u otro almacenamiento compatible con S3) en `localhost:9000` con un bucket `metamapa-media`, solo para `dynamic-source`
-
-### Configuración
-Cada módulo trae un `application.properties.example`. Copialo como `application.properties` en la misma carpeta y completá usuario y contraseña de MySQL y, si hace falta, URLs y puertos. En `statistics-service` y `aggregation-service` revisá `aggregation-service.url` y `api.gateway.url`.
-
-### Orden de arranque
-Desde `backend/`:
+To run the gateway security tests from the command line:
 
 ```bash
-./mvnw -pl server-registry spring-boot:run     # 1. Eureka
-./mvnw -pl user-service spring-boot:run        # 2. Usuarios
-./mvnw -pl aggregation-service spring-boot:run # 3. Agregador
-./mvnw -pl static-source spring-boot:run       # 4. Fuentes
-./mvnw -pl dynamic-source spring-boot:run
-./mvnw -pl proxy-source spring-boot:run
-./mvnw -pl statistics-service spring-boot:run  # 5. Estadísticas
-./mvnw -pl api-gateway spring-boot:run         # 6. Gateway
+npx newman run postman/MetaMapa.postman_collection.json -e postman/MetaMapa.local.postman_environment.example.json --folder "API Gateway"
 ```
 
-Y el cliente web, desde `frontend/`:
+Details, coverage and how to run the collections in Postman's Collection Runner: [docs/testing.md](docs/testing.md).
 
-```bash
-./mvnw spring-boot:run
-```
+## Documentation
 
-Con todo arriba, la aplicación queda en **http://localhost:8085**.
+| Document | Contents |
+|---|---|
+| [Architecture](docs/architecture.md) | Services, responsibilities, communication (push, gateway, Eureka) |
+| [Authentication](docs/authentication.md) | Token design, gateway route rules, session + JWT scheme |
+| [Design decisions](docs/design-decisions.md) | Short ADRs: context, decision, alternatives, consequences |
+| [Evolution](docs/evolution.md) | What each of the six deliveries asked for and what was built |
+| [Running locally](docs/running-locally.md) | Configuration, keys, start-up order, seeding data |
+| [Testing](docs/testing.md) | Postman collections, coverage and how to run them |
 
----
+## Team
 
-## Estructura del repositorio
-
-```
-.
-├── backend/                  # Maven multi-módulo
-│   ├── api-gateway/
-│   ├── server-registry/
-│   ├── user-service/
-│   ├── aggregation-service/
-│   ├── static-source/
-│   ├── dynamic-source/
-│   ├── proxy-source/
-│   └── statistics-service/
-└── frontend/                 # Cliente web (Thymeleaf)
-```
-
-## Equipo
-
-Grupo 18 · UTN FRBA · 2025
-- Facundo Diez Forradellas
-- Valentin Osa
-- Mateo Hernandez
-- Lautaro Dario Cicala Fontao
+Built by a team of five at UTN FRBA:
+[@FacundoDiezF](https://github.com/FacundoDiezF), [@valenosa](https://github.com/valenosa), [@mateonhernandez](https://github.com/mateonhernandez), [@Cicalalautaro](https://github.com/Cicalalautaro) and [@lDevecchi](https://github.com/lDevecchi).
